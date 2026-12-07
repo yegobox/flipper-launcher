@@ -177,8 +177,10 @@ impl AppEntry {
 }
 
 pub async fn fetch(client: &reqwest::Client, url: &str) -> Result<Manifest, String> {
+    // Bounded: a stalled network must not hang a launch or the updater.
     let resp = client
         .get(url)
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("could not reach the app catalog: {e}"))?;
