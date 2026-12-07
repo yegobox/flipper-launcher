@@ -268,6 +268,15 @@ async fn open(app: &AppHandle, id: &str) -> Result<bool, String> {
     if launch::is_running(&paths) {
         // Never start a second copy (Ditto holds a lock on its data dir).
         // On macOS `open` only brings the running copy to the front.
+        crate::diag::log(format!("open {id}: already running, focusing it"));
+        #[cfg(windows)]
+        if !launch::focus_running(&paths) {
+            crate::diag::log(format!("open {id}: running but no window found"));
+            return Err(format!(
+                "{} is running but has no window to show. Close it from Task Manager and try again.",
+                shared.app_name(id)
+            ));
+        }
         #[cfg(target_os = "macos")]
         {
             let state = paths.load();
@@ -288,7 +297,11 @@ async fn open(app: &AppHandle, id: &str) -> Result<bool, String> {
         .entry_path(&state, &current)
         .ok_or("installation is damaged; install it again")?;
     let env = launch::taskbar_env(&paths, id, &shared.app_name(id));
-    launch::spawn(&entry, &env).map_err(|e| format!("could not start: {e}"))?;
+    if let Err(e) = launch::spawn(&entry, &env) {
+        crate::diag::log(format!("open {id}: spawn {} failed: {e}", entry.display()));
+        return Err(format!("could not start: {e}"));
+    }
+    crate::diag::log(format!("open {id}: started {}", entry.display()));
     let _ = app.emit("apps-changed", ());
 
     if state.last_good.as_deref() == Some(current.as_str()) {
@@ -459,8 +472,20 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 fn launch_from_shortcut(app: &AppHandle, id: String, exit_when_done: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = refresh(&app.state::<Shared>()).await;
-        match open(&app, &id).await {
+        crate::diag::log(format!("launch {id} (exit_when_done={exit_when_done})"));
+        // Open from what is installed. The catalog only supplies the display
+        // name, so give it a moment, never the network's whole timeout: a pin
+        // must not look dead on a slow connection.
+        let _ = tokio::time::timeout(Duration::from_secs(3), refresh(&app.state::<Shared>())).await;
+        let opened = open(&app, &id).await;
+        if let Err(e) = &opened {
+            crate::diag::log(format!("launch {id}: {e}"));
+        }
+        // The quick refresh may have timed out; the update step needs the catalog.
+        if app.state::<Shared>().manifest.lock().unwrap().is_none() {
+            let _ = refresh(&app.state::<Shared>()).await;
+        }
+        match opened {
             // Started cold (Atlas was not in the tray): stay there to keep
             // updating if the user allows a background launcher, otherwise
             // fetch what is new for the next open and exit.
@@ -733,6 +758,8 @@ pub fn run() {
                 launcher_update: Mutex::new(None),
                 checked_at: Mutex::new(None),
             });
+            crate::diag::init(app.path().app_local_data_dir()?);
+            crate::diag::log(format!("start {:?}", args));
             sync_all_shortcuts(app.state::<Shared>().apps_root.clone());
             let handle = app.handle().clone();
             if let Some(id) = install_id.clone() {

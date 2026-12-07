@@ -12,8 +12,9 @@
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, Result, HSTRING, PWSTR};
+use windows::core::{Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -25,8 +26,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellLinkW,
-    SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT,
+    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellLinkW, SHChangeNotify,
+    SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE, SW_SHOW,
 };
 
 /// One per app, never per version: the taskbar groups and pins by it.
@@ -88,6 +93,8 @@ pub struct Link {
     pub target: String,
     pub args: String,
     pub app_user_model_id: Option<String>,
+    /// The icon file (not the index).
+    pub icon: String,
 }
 
 /// Write `path` as a shortcut that opens `app_id` through the launcher.
@@ -126,6 +133,9 @@ pub fn read_link(path: &Path) -> Result<Link> {
         link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
         let mut args = [0u16; 1024];
         link.GetArguments(&mut args)?;
+        let mut icon = [0u16; 1024];
+        let mut icon_index = 0i32;
+        let _ = link.GetIconLocation(&mut icon, &mut icon_index);
         let store: IPropertyStore = link.cast()?;
         let id = store.GetValue(&PKEY_AppUserModel_ID).ok().and_then(|v| {
             let inner = &v.Anonymous.Anonymous;
@@ -137,7 +147,65 @@ pub fn read_link(path: &Path) -> Result<Link> {
             target: wide_to_string(&target),
             args: wide_to_string(&args),
             app_user_model_id: id,
+            icon: wide_to_string(&icon),
         })
+    }
+}
+
+/// Tell Start and Explorer to drop cached shortcut icons.
+pub fn refresh_icons() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
+struct Search {
+    pids: Vec<u32>,
+    found: Vec<HWND>,
+}
+
+unsafe extern "system" fn collect_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut Search);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    // Top-level windows only (no owner): dialogs and tool windows are not the app's face.
+    let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|w| !w.0.is_null());
+    if search.pids.contains(&pid) && !owned {
+        search.found.push(hwnd);
+    }
+    BOOL(1)
+}
+
+/// Restore and raise the top-level windows of these processes, hidden ones
+/// included (an app parked off-screen still counts as open). True if any.
+pub fn focus_windows_of(pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    let mut search = Search {
+        pids: pids.to_vec(),
+        found: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_windows),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+        // Prefer a visible window; the app's own are all we touch.
+        let target = search
+            .found
+            .iter()
+            .copied()
+            .find(|&w| IsWindowVisible(w).as_bool())
+            .or_else(|| search.found.first().copied());
+        let Some(hwnd) = target else {
+            return false;
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        true
     }
 }
 

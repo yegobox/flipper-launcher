@@ -18,6 +18,8 @@ mod store;
 #[cfg(desktop)]
 mod desktop;
 #[cfg(desktop)]
+mod diag;
+#[cfg(desktop)]
 mod launch;
 #[cfg(windows)]
 mod winshell;

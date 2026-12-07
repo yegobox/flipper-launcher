@@ -8,10 +8,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-/// True when any process runs an executable from this app's version folders.
+/// Pids of processes running an executable from this app's version folders.
 /// Flipper's Ditto store allows one process per data dir, so the launcher must
 /// never swap a version (or start a second copy) underneath a running one.
-pub fn is_running(paths: &AppPaths) -> bool {
+fn running_pids(paths: &AppPaths) -> Vec<u32> {
     let versions = paths.versions();
     // dunce, not std: on Windows std returns `\\?\C:\…`, which never prefixes
     // the `C:\…` paths processes report, so a running app looked closed.
@@ -24,7 +24,22 @@ pub fn is_running(paths: &AppPaths) -> bool {
     );
     sys.processes()
         .values()
-        .any(|p| p.exe().is_some_and(|exe| exe.starts_with(&versions)))
+        .filter(|p| p.exe().is_some_and(|exe| exe.starts_with(&versions)))
+        .map(|p| p.pid().as_u32())
+        .collect()
+}
+
+/// True when any process runs an executable from this app's version folders.
+pub fn is_running(paths: &AppPaths) -> bool {
+    !running_pids(paths).is_empty()
+}
+
+/// Bring the running app's window to the front (Windows). A click on a
+/// shortcut or pin while the app is open, minimised or behind other windows
+/// must visibly do something. Returns whether a window was found.
+#[cfg(windows)]
+pub fn focus_running(paths: &AppPaths) -> bool {
+    crate::winshell::focus_windows_of(&running_pids(paths))
 }
 
 /// Start `entry` detached so it outlives the launcher, with `env` added
@@ -166,19 +181,25 @@ pub fn sync_shortcuts(paths: &AppPaths, app_id: &str, create: Option<&str>) -> i
         // Stable icon: a copy of the current entry, outside versions/.
         let state = paths.load();
         let icon = paths.shortcut_icon();
-        if let Some(entry) = state
+        let entry = state
             .current
             .as_deref()
-            .and_then(|v| paths.entry_path(&state, v))
-        {
-            if std::fs::read(&entry).ok() != std::fs::read(&icon).ok() {
+            .and_then(|v| paths.entry_path(&state, v));
+        if let Some(entry) = &entry {
+            if std::fs::read(entry).ok() != std::fs::read(&icon).ok() {
                 // Explorer may hold the old copy open; keep it and retry next start.
-                let _ = std::fs::copy(&entry, &icon);
+                if let Err(e) = std::fs::copy(entry, &icon) {
+                    crate::diag::log(format!("{app_id}: icon copy failed: {e}"));
+                }
             }
         }
-        let icon = icon.exists().then_some(icon.as_path());
+        // Never the launcher's own icon: without the stable copy, point at the
+        // app's exe (a pin there is repaired on the next start, once the copy works).
+        let icon_path = if icon.exists() { Some(icon) } else { entry };
+        let icon = icon_path.as_deref();
         let aumid = winshell::app_user_model_id(app_id);
         let mut result = Ok(());
+        let mut repaired = false;
 
         if let Some(name) = create {
             for dir in winshell::new_shortcut_dirs()
@@ -193,13 +214,20 @@ pub fn sync_shortcuts(paths: &AppPaths, app_id: &str, create: Option<&str>) -> i
         }
 
         for (path, link) in app_links(&launcher, paths, app_id) {
-            let current = link
-                .target
-                .eq_ignore_ascii_case(&launcher.to_string_lossy())
-                && link.app_user_model_id.as_deref() == Some(aumid.as_str());
+            let current = link_is_current(
+                &link.target,
+                link.app_user_model_id.as_deref(),
+                &link.icon,
+                &Wanted {
+                    launcher: &launcher.to_string_lossy(),
+                    aumid: &aumid,
+                    icon: icon.map(|i| i.to_string_lossy()).as_deref(),
+                },
+            );
             if current {
                 continue;
             }
+            repaired = true;
             let name = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -207,6 +235,10 @@ pub fn sync_shortcuts(paths: &AppPaths, app_id: &str, create: Option<&str>) -> i
             if let Err(e) = winshell::write_link(&path, &launcher, app_id, &name, icon) {
                 result = Err(io::Error::other(format!("{}: {e}", path.display())));
             }
+        }
+        if repaired || create.is_some() {
+            // Start and Explorer cache link icons; tell them to look again.
+            winshell::refresh_icons();
         }
         result
     }
@@ -235,6 +267,25 @@ pub fn sync_shortcuts(paths: &AppPaths, app_id: &str, create: Option<&str>) -> i
         let _ = launcher;
         Ok(())
     }
+}
+
+/// What `sync_shortcuts` writes into a shortcut.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Wanted<'a> {
+    launcher: &'a str,
+    aumid: &'a str,
+    /// None when the app has no icon to show yet: leave the link's icon alone.
+    icon: Option<&'a str>,
+}
+
+/// Is an existing shortcut already what `sync_shortcuts` would write? It must
+/// open the launcher, carry the app's AppUserModelID, and show the app's icon,
+/// not the launcher's (links written before the stable icon existed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn link_is_current(target: &str, aumid: Option<&str>, icon: &str, want: &Wanted) -> bool {
+    target.eq_ignore_ascii_case(want.launcher)
+        && aumid == Some(want.aumid)
+        && want.icon.is_none_or(|i| icon.eq_ignore_ascii_case(i))
 }
 
 /// Every Windows shortcut and taskbar pin that opens `app_id` (see `opens_app`).
@@ -295,7 +346,7 @@ pub fn remove_shortcut(paths: &AppPaths, app_id: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::opens_app;
+    use super::{link_is_current, opens_app, Wanted};
 
     const LAUNCHER: &str = r"C:\Users\a\AppData\Local\Atlas\atlas.exe";
     const VERSIONS: &str = r"C:\Users\a\AppData\Local\com.yegobox.launcher\apps\flipper\versions";
@@ -338,5 +389,21 @@ mod tests {
             "flipper"
         ));
         assert!(!opens_app("", "", LAUNCHER, VERSIONS, "flipper"));
+    }
+
+    #[test]
+    fn link_with_the_launcher_icon_is_repaired() {
+        let icon = r"C:\Atlas\apps\flipper\icon.exe";
+        let want = Wanted {
+            launcher: LAUNCHER,
+            aumid: "Yegobox.Atlas.flipper",
+            icon: Some(icon),
+        };
+        let id = Some("Yegobox.Atlas.flipper");
+        assert!(link_is_current(LAUNCHER, id, &icon.to_lowercase(), &want));
+        assert!(!link_is_current(LAUNCHER, id, LAUNCHER, &want));
+        assert!(!link_is_current(LAUNCHER, None, icon, &want));
+        let no_icon = Wanted { icon: None, ..want };
+        assert!(link_is_current(LAUNCHER, id, LAUNCHER, &no_icon));
     }
 }
